@@ -1,0 +1,152 @@
+<!DOCTYPE html>
+<html>
+    <head>
+        <title>CIFAR-10 ONNX Browser Demo</title>
+        <style>
+            body { font-family: sans-serif; padding: 20px; line-height: 1.6; }
+            .container { max-width: 600px; margin: 0 auto; }
+            #preview { max-width: 200px; margin-top: 10px; display: none; border: 1px solid #ccc; }
+            #result { margin-top: 20px; font-weight: bold; color: #007bff; font-size: 1.2em; }
+        </style>
+    </head>
+    <body>
+        <div class="container">
+            <h1>CIFAR-10 影像辨識 (ONNX Runtime Web)</h1>
+            <p>請上傳一張圖片 (飛機, 汽車, 鳥, 貓, 鹿, 狗, 青蛙, 馬, 船, 卡車)</p>
+
+            <input type="file" id="uploadInput" accept="image/*">
+            <br>
+            <img id="preview" />
+            <div id="result">等待模型載入...</div>
+        </div>
+
+        <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web/dist/ort.min.js"></script>
+
+        <script>
+            // 定義標籤 (對應 CIFAR-10)
+            const LABELS = ['plane', 'car', 'bird', 'cat', 'deer', 'dog', 'frog', 'horse', 'ship', 'truck'];
+            
+            // 定義模型路徑 (請確保檔案名稱與您的 ONNX 檔名一致)
+            const MODEL_PATH = './image_classifier_model.onnx'; 
+            // 如果要用量化模型，改成 './image_classifier_model_int8.onnx'
+
+            // 全域變數儲存 session
+            let session = null;
+
+            // ==========================================
+            // 核心邏輯 1: 圖片前處理 (JavaScript 版)
+            // 對應 Python 的: resize(32,32) -> ToTensor -> Normalize -> Transpose
+            // ==========================================
+            async function preprocess(imageElement) {
+                // 1. 建立一個 32x32 的 Canvas 來縮放圖片
+                const canvas = document.createElement('canvas');
+                canvas.width = 32;
+                canvas.height = 32;
+                const ctx = canvas.getContext('2d');
+                ctx.drawImage(imageElement, 0, 0, 32, 32);
+                
+                // 2. 取得像素資料 (RGBA, 0~255)
+                const imageData = ctx.getImageData(0, 0, 32, 32);
+                const { data } = imageData; 
+                
+                // 3. 準備存放 Float32 的陣列 (1 batch * 3 channels * 32 height * 32 width)
+                const inputTensor = new Float32Array(1 * 3 * 32 * 32);
+                
+                // CIFAR-10 Mean & Std (與 Python 程式碼一致)
+                const mean = [0.4914, 0.4822, 0.4465];
+                const std = [0.2470, 0.2435, 0.2616];
+
+                // 4. 迴圈處理每個像素
+                // JavaScript 的 Canvas 是 RGBA 排列，我們需要轉成 PyTorch 的 NCHW 排列
+                // 也就是先放所有的 R，再放所有的 G，最後放所有的 B
+                for (let i = 0; i < 32 * 32; i++) {
+                    // Canvas data index: 4 bytes per pixel (R, G, B, A)
+                    const r = data[i * 4] / 255.0;
+                    const g = data[i * 4 + 1] / 255.0;
+                    const b = data[i * 4 + 2] / 255.0;
+
+                    // Normalize & Assign to NCHW layout
+                    // R channel
+                    inputTensor[i] = (r - mean[0]) / std[0];
+                    // G channel (offset by 32*32)
+                    inputTensor[i + 1024] = (g - mean[1]) / std[1];
+                    // B channel (offset by 2*32*32)
+                    inputTensor[i + 2048] = (b - mean[2]) / std[2];
+                }
+                
+                // 回傳 ONNX Tensor 物件，形狀為 [1, 3, 32, 32]
+                return new ort.Tensor('float32', inputTensor, [1, 3, 32, 32]);
+            }
+
+            // ==========================================
+            // 核心邏輯 2: 主程式
+            // ==========================================
+            async function main() {
+                const resultDiv = document.getElementById('result');
+                
+                try {
+                    // 1. 載入模型
+                    // 使用 WebAssembly 後端 (wasm) 執行
+                    session = await ort.InferenceSession.create(MODEL_PATH);
+                    resultDiv.innerText = "模型載入完成！請選擇圖片。";
+
+                    // 2. 設定上傳監聽器
+                    const uploadInput = document.getElementById('uploadInput');
+                    uploadInput.addEventListener('change', async function(evt) {
+                        const file = evt.target.files[0];
+                        if (!file) return;
+
+                        // 顯示圖片預覽
+                        const img = document.getElementById('preview');
+                        img.src = URL.createObjectURL(file);
+                        img.style.display = 'block';
+                        resultDiv.innerText = "正在辨識中...";
+
+                        // 圖片載入後開始推論
+                        img.onload = async function() {
+                            try {
+                                // A. 前處理
+                                const tensorInput = await preprocess(img);
+
+                                // B. 準備 Feeds
+                                // 注意：這裡的 key 'input' 必須對應您 Python export 時的 input_names=['input']
+                                const feeds = { input: tensorInput };
+
+                                // C. 執行推論
+                                const results = await session.run(feeds);
+
+                                // D. 讀取結果
+                                // 注意：這裡的 key 'logits' 必須對應您 Python export 時的 output_names=['logits']
+                                const outputData = results.logits.data;
+
+                                // E. 找出最大值的 Index (ArgMax)
+                                let maxIndex = 0;
+                                let maxValue = outputData[0];
+                                for (let i = 1; i < outputData.length; i++) {
+                                    if (outputData[i] > maxValue) {
+                                        maxValue = outputData[i];
+                                        maxIndex = i;
+                                    }
+                                }
+
+                                // F. 顯示結果
+                                resultDiv.innerText = `預測結果: ${LABELS[maxIndex]} (信心分數: ${maxValue.toFixed(4)})`;
+
+                            } catch (e) {
+                                resultDiv.innerText = `推論錯誤: ${e}`;
+                                console.error(e);
+                            }
+                        };
+                    });
+
+                } catch (e) {
+                    resultDiv.innerText = `無法載入 ONNX 模型: ${e}. 請確認 .onnx 檔案是否存在。`;
+                    console.error(e);
+                }
+            }
+
+            // 啟動主程式
+            main();
+        </script>
+    </body>
+</html>
